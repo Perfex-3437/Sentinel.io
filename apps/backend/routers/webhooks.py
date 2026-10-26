@@ -8,7 +8,10 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, status
 
-from ..database import ConfigurationError, get_supabase
+try:
+    from apps.backend.database import ConfigurationError, get_supabase
+except ImportError:  # pragma: no cover - supports direct script execution
+    from ..database import ConfigurationError, get_supabase
 
 router = APIRouter(tags=["webhooks"])
 

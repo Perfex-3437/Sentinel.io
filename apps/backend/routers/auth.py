@@ -7,7 +7,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from ..database import ConfigurationError, get_supabase
+try:
+    from apps.backend.database import ConfigurationError, get_supabase
+except ImportError:  # pragma: no cover - supports direct script execution
+    from ..database import ConfigurationError, get_supabase
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 bearer_scheme = HTTPBearer(auto_error=False)

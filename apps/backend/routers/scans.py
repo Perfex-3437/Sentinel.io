@@ -8,10 +8,19 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from ..database import ConfigurationError, get_supabase
-from ..models.scans import ScanCreateRequest, ScanLogResponse
-from .auth import get_current_user
-from ..workers.sentinel import run_sentinel_scan
+try:
+    from apps.backend.database import ConfigurationError, get_supabase
+    from apps.backend.models.scans import ScanCreateRequest, ScanLogResponse
+    from apps.backend.workers.sentinel import run_sentinel_scan
+except ImportError:  # pragma: no cover - supports direct script execution
+    from ..database import ConfigurationError, get_supabase
+    from ..models.scans import ScanCreateRequest, ScanLogResponse
+    from ..workers.sentinel import run_sentinel_scan
+
+try:
+    from apps.backend.routers.auth import get_current_user
+except ImportError:  # pragma: no cover - supports direct script execution
+    from .auth import get_current_user
 
 router = APIRouter(prefix="/scans", tags=["scans"])
 

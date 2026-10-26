@@ -8,7 +8,13 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .routers import auth, scans, webhooks
+try:
+    from apps.backend.routers import auth, scans, webhooks
+except ImportError:  # pragma: no cover - supports direct script execution
+    try:
+        from .routers import auth, scans, webhooks
+    except ImportError:  # pragma: no cover - legacy local layout
+        from routers import auth, scans, webhooks
 
 load_dotenv()
 
