@@ -1,0 +1,170 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { supabase } from "@/lib/supabase";
+
+type ScanLog = {
+  id: string;
+  target_domain?: string | null;
+  status: string;
+  created_at?: string;
+  findings?: Array<{ indicator_type?: string; redacted_match?: string; severity?: string }>;
+};
+
+type SubscriptionStatus = {
+  status?: string;
+  email?: string;
+  product_id?: string;
+};
+
+export default function DashboardPage() {
+  const [sessionReady, setSessionReady] = useState(false);
+  const [scanLogs, setScanLogs] = useState<ScanLog[]>([]);
+  const [subscription, setSubscription] = useState<SubscriptionStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const loadDashboard = async () => {
+      if (!supabase) {
+        setError("Add Supabase credentials to .env.local to activate auth and dashboard data.");
+        setSessionReady(true);
+        return;
+      }
+
+      const { data: sessionData } = await supabase.auth.getSession();
+      const currentSession = sessionData.session;
+
+      if (!currentSession) {
+        setError("Sign in with GitHub to access your dashboard.");
+        setSessionReady(true);
+        return;
+      }
+
+      const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
+      const authHeaders = { Authorization: `Bearer ${currentSession.access_token}` };
+
+      try {
+        const [logsResponse, profileResponse] = await Promise.all([
+          fetch(`${apiBase}/scans`, { headers: authHeaders }),
+          fetch(`${apiBase}/auth/me`, { headers: authHeaders }),
+        ]);
+
+        if (!logsResponse.ok) {
+          throw new Error("Unable to load scan logs.");
+        }
+        if (!profileResponse.ok) {
+          throw new Error("Unable to load account profile.");
+        }
+
+        const logs = (await logsResponse.json()) as ScanLog[];
+        const profile = (await profileResponse.json()) as { email?: string; metadata?: { subscription_status?: string; plan?: string } };
+
+        setScanLogs(logs);
+        setSubscription({
+          email: profile.email,
+          status: profile.metadata?.subscription_status || "trial",
+          product_id: profile.metadata?.plan || "starter",
+        });
+      } catch (loadError) {
+        console.error(loadError);
+        setError("The API is unavailable or not configured yet. Dashboard data will show mock values instead.");
+        setScanLogs([
+          {
+            id: "demo-1",
+            status: "completed",
+            target_domain: "api.example.com",
+            findings: [{ indicator_type: "high_entropy_token", redacted_match: "ab12…89cd", severity: "medium" }],
+          },
+        ]);
+        setSubscription({ status: "trial", email: "demo@sentinel.io", product_id: "starter" });
+      } finally {
+        setSessionReady(true);
+      }
+    };
+
+    loadDashboard();
+  }, []);
+
+  if (!sessionReady) {
+    return <div className="flex min-h-screen items-center justify-center bg-slate-950 text-slate-200">Loading dashboard…</div>;
+  }
+
+  return (
+    <main className="min-h-screen bg-slate-950 px-6 py-10 text-slate-100">
+      <div className="mx-auto max-w-6xl">
+        <header className="mb-8 flex items-center justify-between">
+          <div>
+            <p className="text-xs uppercase tracking-[0.2em] text-slate-400">Security dashboard</p>
+            <h1 className="mt-2 text-3xl font-bold text-white">Sentinel control center</h1>
+          </div>
+          <div className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm font-medium text-emerald-300">
+            {subscription?.status ? `Subscription: ${subscription.status}` : "Guest mode"}
+          </div>
+        </header>
+
+        {error ? (
+          <div className="mb-8 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-200">
+            {error}
+          </div>
+        ) : null}
+
+        <section className="mb-8 grid gap-6 md:grid-cols-3">
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+            <p className="text-sm text-slate-400">Active plan</p>
+            <p className="mt-3 text-2xl font-semibold text-white">{subscription?.product_id || "starter"}</p>
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+            <p className="text-sm text-slate-400">Account email</p>
+            <p className="mt-3 truncate text-xl font-semibold text-white">{subscription?.email || "not signed in"}</p>
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+            <p className="text-sm text-slate-400">Open findings</p>
+            <p className="mt-3 text-2xl font-semibold text-white">{scanLogs.reduce((total, log) => total + (log.findings?.length || 0), 0)}</p>
+          </div>
+        </section>
+
+        <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6">
+          <div className="mb-5 flex items-center justify-between">
+            <h2 className="text-lg font-semibold text-white">Scan logs</h2>
+            <button className="rounded-lg border border-slate-700 px-3 py-2 text-sm font-medium text-slate-200 hover:border-slate-600">
+              Run scan
+            </button>
+          </div>
+
+          <div className="overflow-hidden rounded-xl border border-slate-800">
+            <table className="min-w-full divide-y divide-slate-800 text-left">
+              <thead className="bg-slate-950/80">
+                <tr>
+                  <th className="px-4 py-3 text-xs uppercase tracking-[0.2em] text-slate-400">Target</th>
+                  <th className="px-4 py-3 text-xs uppercase tracking-[0.2em] text-slate-400">Status</th>
+                  <th className="px-4 py-3 text-xs uppercase tracking-[0.2em] text-slate-400">Findings</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800 bg-slate-900/60">
+                {scanLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="px-4 py-8 text-center text-slate-400">
+                      No scan activity has been recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  scanLogs.map((log) => (
+                    <tr key={log.id}>
+                      <td className="px-4 py-3 text-sm text-slate-200">{log.target_domain || "manual"}</td>
+                      <td className="px-4 py-3">
+                        <span className="inline-flex rounded-full border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200">
+                          {log.status || "queued"}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-sm text-slate-200">{log.findings?.length || 0}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+  );
+}
