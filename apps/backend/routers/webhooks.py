@@ -1,74 +1,105 @@
-"""Lemon Squeezy webhook ingestion."""
+"""Gumroad webhook ingestion."""
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import os
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, status
 
 from ..database import ConfigurationError, get_supabase
-from ..models.webhooks import LemonSqueezyWebhookEvent
 
 router = APIRouter(tags=["webhooks"])
-SUPPORTED_EVENTS = {"order_created", "subscription_updated", "subscription_cancelled"}
 
 
-def _subscription_status(event_name: str, attributes: dict[str, Any]) -> str:
-    if event_name == "subscription_cancelled" or attributes.get("status") in {"cancelled", "expired", "past_due", "unpaid"}:
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _normalize_email(value: Any) -> str | None:
+    if value is None:
+        return None
+
+    email = str(value).strip()
+    return email.lower() if email else None
+
+
+def _subscription_status(form_data: dict[str, Any]) -> str:
+    sale_state = str(form_data.get("sale_state") or form_data.get("status") or "").strip().lower()
+    subscription_status = str(
+        form_data.get("subscription_status") or form_data.get("subscription_state") or ""
+    ).strip().lower()
+
+    if sale_state in {"cancelled", "canceled", "refunded", "failed", "expired", "chargeback"} or subscription_status in {
+        "cancelled",
+        "canceled",
+        "expired",
+        "ended",
+    }:
         return "cancelled"
-    if attributes.get("status") in {"on_trial", "trialing"}:
+    if sale_state in {"trial", "trialing", "on_trial"} or subscription_status in {"trial", "trialing", "on_trial"}:
         return "trial"
+    if sale_state in {"paid", "completed", "successful", "active", "fulfilled", "purchased"} or subscription_status in {"active", "paid"}:
+        return "active"
     return "active"
 
 
-def _extract_email(event: LemonSqueezyWebhookEvent, attributes: dict[str, Any]) -> str | None:
-    return attributes.get("user_email") or attributes.get("email") or event.meta.get("custom_data", {}).get("email")
+@router.post("/webhook/gumroad", status_code=status.HTTP_200_OK)
+async def gumroad_webhook(request: Request) -> dict[str, str]:
+    content_type = request.headers.get("content-type", "")
+    if "application/x-www-form-urlencoded" not in content_type.lower():
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Unsupported Content-Type")
 
-
-@router.post("/webhook/lemonsqueezy", status_code=status.HTTP_200_OK)
-async def lemonsqueezy_webhook(request: Request, x_signature: str | None = Header(default=None, alias="X-Signature")) -> dict[str, str]:
-    secret = os.getenv("LEMONSQUEEZY_WEBHOOK_SECRET")
-    if not secret:
-        raise HTTPException(status_code=503, detail="Webhook signing secret is not configured")
-
-    body = await request.body()
-    expected_signature = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    if not x_signature or not hmac.compare_digest(x_signature, expected_signature):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
-
-    try:
-        event = LemonSqueezyWebhookEvent.model_validate_json(body)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid webhook JSON") from exc
-
-    event_name = str(event.meta.get("event_name", ""))
-    if event_name not in SUPPORTED_EVENTS:
-        return {"status": "ignored"}
-
-    attributes = event.data.get("attributes", {})
-    if not isinstance(attributes, dict):
-        raise HTTPException(status_code=400, detail="Malformed event attributes")
-    email = _extract_email(event, attributes)
+    form_data = await request.form()
+    payload = {key: value for key, value in form_data.items()}
+    email = _normalize_email(payload.get("email") or payload.get("buyer_email"))
     if not email:
-        raise HTTPException(status_code=400, detail="Webhook event did not include a customer email")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Webhook event did not include a customer email")
 
-    product_id = attributes.get("product_id") or event.meta.get("product_id") or attributes.get("variant_id")
-    payload = {
-        "email": email.lower(),
-        "product_id": str(product_id) if product_id is not None else None,
-        "status": _subscription_status(event_name, attributes),
-        "lemon_squeezy_event": event_name,
-        "lemon_squeezy_subscription_id": str(event.data.get("id", "")) or None,
+    product_name = str(payload.get("product_name") or payload.get("product") or payload.get("product_id") or "").strip() or None
+    test_ping = _as_bool(payload.get("test"))
+    configured_secret = os.getenv("GUMROAD_WEBHOOK_SECRET")
+
+    if not test_ping:
+        if not configured_secret:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Gumroad webhook secret is not configured")
+
+        signature = (
+            request.headers.get("X-Gumroad-Webhook-Secret")
+            or request.headers.get("X-Gumroad-Signature")
+            or payload.get("secret")
+        )
+        if not signature or str(signature) != configured_secret:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Gumroad webhook signature")
+
+    status_value = _subscription_status(payload)
+    upsert_payload = {
+        "email": email,
+        "product_id": product_name,
+        "status": status_value,
         "updated_at": datetime.now(timezone.utc).isoformat(),
+        "gumroad_test_ping": test_ping,
     }
+
     try:
-        get_supabase().table("subscriptions").upsert(payload, on_conflict="email").execute()
+        existing = get_supabase().table("subscriptions").select("email").eq("email", email).limit(1).execute()
+        if existing.data:
+            get_supabase().table("subscriptions").update({
+                "product_id": product_name,
+                "status": status_value,
+                "updated_at": upsert_payload["updated_at"],
+                "gumroad_test_ping": test_ping,
+            }).eq("email", email).execute()
+        else:
+            get_supabase().table("subscriptions").insert(upsert_payload).execute()
     except ConfigurationError as exc:
-        raise HTTPException(status_code=503, detail="Database configuration unavailable") from exc
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database configuration unavailable") from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail="Unable to persist subscription update") from exc
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Unable to persist subscription update") from exc
+
     return {"status": "processed"}
