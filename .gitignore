@@ -1,5 +1,10 @@
 __pycache__/
 *.py[cod]
 .env
+.env.*
 .venv/
 venv/
+node_modules/
+.next/
+out/
+.DS_Store
